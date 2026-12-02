@@ -142,3 +142,30 @@ Three gaps still matter when running real GPU workloads:
 3. **Leader failover pause window:** In `PostgresSchedulerLeadership` (`app/infrastructure/postgres_scheduler_leadership.py:24-27`), if the elected leader loses network connectivity silently, the advisory lock can take up to a minute to time out and hand over to another server — pausing scheduling and recovery during that gap.
 
 ---
+
+## 4. How AetherGrid Compares to Existing AI Infrastructure
+
+| Area | AetherGrid | Kubernetes | Slurm | Ray |
+| :--- | :--- | :--- | :--- | :--- |
+| **State Store** | PostgreSQL (relational tables + advisory locks) | Distributed key-value store (etcd) | Central controller daemon + state files | In-memory cluster state store |
+| **Scheduling** | Single leader, 1-second tick, scalar best-fit | Pluggable scheduler + add-ons for batch/gang jobs | Built-in batch queuing, backfill and multi-node jobs | Fast task and actor placement across workers |
+| **GPU Support** | One `vram_mib` integer (no device IDs) | Per-GPU device allocation and container isolation | Native multi-GPU and cluster topology scheduling | Per-GPU assignment and `CUDA_VISIBLE_DEVICES` |
+| **Multi-Tenancy** | Strong DB + test-enforced scoping; static per-tenant nodes | Namespaces, RBAC, resource quotas and network policies | User accounts, partitions and fair-share queues | Light native tenancy (often separate clusters) |
+| **Ownership & Audit** | Fenced lease IDs + immutable event log | Pod lifecycle + controller reconciliation | Job IDs + OS-level process limits | Task and actor ownership tracking |
+
+**Bottom line:** AetherGrid makes a smart trade-off for **small-to-mid-sized teams running auditable batch AI jobs** who already trust PostgreSQL and do not want the heavy operational overhead of Kubernetes or Slurm. Its PostgreSQL foundation can scale comfortably to hundreds or low-thousands of nodes once scheduling queries are pushed into SQL (`WHERE status = 'QUEUED' ORDER BY priority DESC LIMIT N`) and GPUs are modeled as real devices.
+
+---
+
+## 5. Recommended Next Steps (Priority Order)
+
+1. **Immediate — Fix scheduling starvation & query load:**
+   - Filter candidate nodes in `Scheduler.select_node()` to only those with an `IDLE` worker.
+   - Replace `list_across_tenants()` in `SchedulerLoopService` with a bounded SQL query (`WHERE status = 'QUEUED' ORDER BY priority DESC, submitted_at ASC LIMIT N`), and wrap node allocation, job update and lease creation in one PostgreSQL transaction.
+2. **Near-Term — Upgrade GPU modeling & placement:**
+   - Track discrete GPU devices (`gpu_count`, `vram_per_gpu_mib`, `gpu_model`) instead of one `vram_mib` number, pass `CUDA_VISIBLE_DEVICES` inside `job_supervisor.py` and keep CPU-only jobs off GPU nodes when CPU nodes are available.
+3. **Near-Term — Close multi-tenant fairness & clock gaps:**
+   - Switch lease renewal and expiry checks to PostgreSQL `NOW()`.
+   - Add per-tenant rate limits with bounded memory (or Redis), add per-tenant round-robin scheduling fairness and add the `WHERE leases.tenant_id = EXCLUDED.tenant_id` guard to `PostgresLeaseRepository.save()`.
+4. **Medium-Term — Sandboxing & GPU health checks:**
+   - Add Docker container isolation and Linux resource limits plus a quick `nvidia-smi` health check after failures before introducing shared multi-tenant GPU pools.
