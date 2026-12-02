@@ -90,3 +90,55 @@ Tracing `SchedulerLoopService.execute()` (`app/application/services/scheduler_lo
 - **Non-atomic saves:** Saving the updated node (`scheduler_loop_service.py:77`) and saving the scheduled job (`scheduler_loop_service.py:81`) happen in separate database transactions. If the server crashes between those two calls, the node's `available` capacity stays reduced permanently because it is stored as a counter rather than recalculated from active leases.
 
 ---
+
+## 2. Deep Dive: ADR 0064 — Isolate Resources by Tenant
+
+### What ADR 0064 Does (and What Works Well)
+ADR 0064 makes AetherGrid multi-tenant inside one shared PostgreSQL database. Every API key belongs to one tenant, every table (`api_keys`, `nodes`, `jobs`, `workers`, `leases`, `events`) has a required `tenant_id` column and every route filters by the caller's tenant.
+- **Strength:** Automated tests verify that every repository method either requires a `TenantId` or is explicitly named `*_across_tenants` (`tests/domain/test_repository_tenant_rule.py`), and that every API route is listed and tested across two tenants (`tests/presentation/test_route_tenancy_registry.py`).
+- **Strength:** PostgreSQL composite foreign keys on `(id, tenant_id)` stop bad application code from ever linking Tenant A's job to Tenant B's node or worker.
+- **Strength:** Looking up another tenant's ID returns a plain `404`, so callers cannot even tell whether that ID exists.
+
+### Engineering Weaknesses & Decisions to Challenge
+
+#### 2.1 Data Is Isolated, But Shared Control-Plane Resources Are Not
+Even though Tenant A cannot read Tenant B's data, both tenants share one database connection pool (5-second timeout), one scheduler loop and one in-memory rate limiter:
+- **Rate-limit bypass by creating extra keys:** `RateLimiterService` (`app/application/services/rate_limiter_service.py:70-111`) limits requests per `ApiKeyId` using a Python dictionary (`self._buckets`) that never deletes old entries. A tenant with the `keys:manage` scope can create 20 sub-keys, get 20 separate rate-limit buckets and flood the shared PostgreSQL pool — slowing down every other tenant. Revoked keys also stay in memory until the server restarts.
+- **One tenant's queue can delay another tenant's idle machines:** `SchedulerLoopService.execute()` (`scheduler_loop_service.py:50-58`) sorts all queued jobs together by priority across all tenants. If Tenant A submits thousands of high-priority jobs (even ones that cannot fit right now), the scheduler spends its tick looping through Tenant A's jobs and delays scheduling Tenant B's jobs onto Tenant B's own idle nodes.
+
+**Improvement:** Enforce both a per-key *and* a per-tenant rate limit (with bounded memory or Redis), and give each tenant a fair per-tick budget in the scheduler loop.
+
+#### 2.2 Dedicated Nodes Per Tenant vs GPU Cost Efficiency
+ADR 0064 point 6 requires every node to belong to one tenant with no shared pool. That keeps security simple, but GPUs are expensive and bursty:
+- Idle GPU servers belonging to Tenant A sit unused while Tenant B has jobs waiting in the queue.
+- If AetherGrid later adds shared GPU pools (listed as a future goal in ADR 0064), running jobs as plain OS subprocesses (`job_supervisor.py`) will not be safe enough. Sharing physical machines across tenants requires Docker containers or VM isolation, strict resource limits, network isolation and GPU memory clearing between runs.
+
+#### 2.3 Small Consistency Gap in `PostgresLeaseRepository.save()`
+Both `PostgresJobRepository.save()` (`postgres_job_repository.py:87`) and `PostgresNodeRepository.save()` (`postgres_node_repository.py:63`) guard their `ON CONFLICT (id) DO UPDATE` queries with `WHERE <table>.tenant_id = EXCLUDED.tenant_id` so an upsert can never touch another tenant's row.
+
+In `app/infrastructure/repositories/postgres_lease_repository.py:79-85`, however, `save()` writes:
+```sql
+ON CONFLICT (id) DO UPDATE SET
+    worker_id = EXCLUDED.worker_id,
+    job_id = EXCLUDED.job_id,
+    tenant_id = EXCLUDED.tenant_id,
+    acquired_at = EXCLUDED.acquired_at,
+    expires_at = EXCLUDED.expires_at
+```
+Composite foreign keys still block linking a lease to another tenant's worker or job, but adding `WHERE leases.tenant_id = EXCLUDED.tenant_id` would keep the same strict rule across every repository.
+
+#### 2.4 No Database-Level Row Security Yet
+ADR 0064 notes that PostgreSQL Row-Level Security (RLS) was deferred. For teams running AI under strict audits (AetherGrid's target users), adding database-level RLS as a future layer protects tenant data even if a new SQL query accidentally forgets `WHERE tenant_id = %s`.
+
+---
+
+## 3. GPU Failure Recovery & Lease Handling
+
+AetherGrid handles basic failure recovery thoughtfully: expired leases are deleted conditionally at delete time so reconciliation cannot steal a lease that was just renewed, offline-node recovery skips workers that still hold a valid lease and `job_supervisor.py` kills the job's process group if the worker agent crashes.
+
+Three gaps still matter when running real GPU workloads:
+1. **Server clock differences across replicas:** Both `PostgresLeaseRepository.renew()` (`postgres_lease_repository.py:120`) and `delete_if_expired()` (`postgres_lease_repository.py:183`) use Python's `utc_now()` instead of PostgreSQL's `NOW()`. When running multiple API servers, even a few seconds of clock drift between servers can cause one server to delete a lease that another server just renewed. Using PostgreSQL `NOW()` gives the whole cluster one shared clock.
+2. **Killing a Linux process does not guarantee a healthy GPU:** Sending `SIGKILL` to a process group does not catch detached background child processes, and it does not verify that the GPU itself recovered cleanly after a crash or stuck CUDA process. After a job fails or is killed, the agent should run a quick `nvidia-smi` check to confirm the GPU is free and healthy before accepting the next job.
+3. **Leader failover pause window:** In `PostgresSchedulerLeadership` (`app/infrastructure/postgres_scheduler_leadership.py:24-27`), if the elected leader loses network connectivity silently, the advisory lock can take up to a minute to time out and hand over to another server — pausing scheduling and recovery during that gap.
+
+---
